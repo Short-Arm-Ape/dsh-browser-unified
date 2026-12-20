@@ -47,6 +47,49 @@ const panelOpen = () => $('advanced').classList.contains('open');
 /** 上一次「重新扫描本地桥」是否用了表单里尚未保存的值（用于在扫描结论后加一句说明）。 */
 let lastTestUsedForm = false;
 
+
+function renderOwnership(status) {
+	const wrap = $('ownership-wrap');
+	const box = $('ownership');
+	if (!wrap || !box) return;
+	const rows = Array.isArray(status.ownership) ? status.ownership : [];
+	const links = Array.isArray(status.links) ? status.links : [];
+	if (rows.length === 0 && links.length <= 1) {
+		wrap.style.display = 'none';
+		box.textContent = '';
+		return;
+	}
+	wrap.style.display = 'block';
+	if (rows.length === 0) {
+		box.textContent = '尚无窗口归属（有命令落到某窗口时才会认领）。已连桥：' + (links.map((l) => l.port + '/' + l.state).join(', ') || '无');
+		return;
+	}
+	box.innerHTML = '';
+	for (const row of rows) {
+		const line = document.createElement('div');
+		line.style.marginBottom = '6px';
+		const label = document.createElement('div');
+		label.textContent = '窗口 ' + row.windowId + ' → ' + row.bridgeId + '（自 ' + (row.claimedAt || '?') + '）';
+		line.appendChild(label);
+		if (links.length > 0) {
+			const sel = document.createElement('select');
+			sel.style.marginTop = '2px';
+			sel.style.width = '100%';
+			for (const link of links) {
+				const opt = document.createElement('option');
+				opt.value = String(link.port);
+				opt.textContent = '交给 port ' + link.port + ' (' + link.state + ')';
+				if (Number(link.port) === Number(row.port)) opt.selected = true;
+				sel.appendChild(opt);
+			}
+			sel.addEventListener('change', () => {
+				chrome.runtime.sendMessage({ type: 'ownershipAssign', windowId: row.windowId, port: Number(sel.value) }, () => refresh());
+			});
+			line.appendChild(sel);
+		}
+		box.appendChild(line);
+	}
+}
 function render(status) {
 	const ring = $('ring');
 	ring.className = `ring ${status.state}`;

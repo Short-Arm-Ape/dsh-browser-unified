@@ -8,19 +8,22 @@ settings namespace (`browser-bridge`) as the upstream plugin it replaces.
 | 项 | 值 |
 |---|---|
 | 包名 | `dsh-browser-unified` |
-| 版本 | 0.7.3 |
+| 版本 | 0.12.0-rc.1 |
 | 许可证 | **AGPL-3.0-only**（含 caob23 收编代码；归属与合规见 NOTICE.md） |
 | 实例 id / 设置命名空间 | `browser-bridge`（与 @caob23 一致，便于迁移） |
-| 提供 | 24 个 `browser_*` 驱动工具、`GuardedBridge` URL 策略守卫、自更新三件套、GUI「浏览器」设置分区 |
+| 提供 | 32 个 `browser_*` 工具、协议 v2 桥（连接池 / 窗口归属 / 单桥降级）、`browser_sandbox`、`GuardedBridge` URL 策略守卫、自更新三件套、GUI「浏览器」设置分区 |
 
 > 不含 caob23 派生代码、希望 MIT 许可的请用同仓库的 MIT 版 `dsh-browser-unified-mit`
 > （`packages/browser-unified-mit`）——但它不带浏览器桥与 `browser_*` 驱动工具。
 
 ## 功能
 
-- **浏览器驱动**：桥接 DSH Browser Control 扩展（CDP），27 个 `browser_*` 工具（含 `browser_wait` 等待原语，以及 2026-10-10 从同伴件 `dsh-browser-buddy` 合并进来的 `browser_tools` / `browser_frames` / `browser_frame_eval`）
+- **浏览器驱动**：桥接 DSH Browser Control 扩展（CDP），32 个 `browser_*` 工具（含 `browser_wait` 等待原语，2026-10-10 从同伴件 `dsh-browser-buddy` 合并进来的 `browser_tools` / `browser_frames` / `browser_frame_eval`，以及 v0.12 的 `browser_sandbox`）
   （navigate/read/snapshot/click/type/press/scroll/tabs/evaluate/screenshot/cleanup/
-  console_log/network_log/network_clear/pdf/emulate）。
+  console_log/network_log/network_clear/pdf/emulate/sandbox）。
+- **协议 v2 与连接池（扩展 1.1.0）**：扩展可同时连接多个桥；`hello` 带 `instanceId` / `windows`，窗口按 `windowId` 记录归属，别的桥操作不属于它的窗口会被 `owner-mismatch` 拒绝；旧协议扩展连接时以 `degraded: single-bridge` 降级并注明 `protocolNote`。popup 里能看到并修改窗口归属。
+- **`browser_sandbox`**：`open | reset | close | status`，另开一个独立 userDataDir / 端口 / shotsDir 的临时浏览器，回执带 `env: sandbox`。默认找不到扩展目录时会依次找包内 `extension/`、浏览器 profile 里记录的已加载扩展路径；Windows 上按默认安装位置找 Edge/Chrome，并按临时目录匹配进程后结束进程树、清理临时目录。
+- **后端 seam 与回执标注**：每条 `browser_*` 回执和报错末尾追加 `backend=extension` 或 `backend=sandbox`；插件提供 `browserBackend` 服务（`resolve` / `current` / `list`）。沙盒后端负责 `browser_sandbox` 的生命周期；`browser_*` 命令走扩展后端。
 - **URL 策略守卫（GuardedBridge）**：`nav` / `tabs.open` 先过统一 `UrlPolicy` 再发给扩展。
   `urlMode: public`（默认）拦私网/回环/云元数据目标；`urlMode: intranet` 放行本地/LAN。
   **云元数据端点可配置**（0.3.0）：`blockMetadata` 总开关 + `metadataHostnames` /
@@ -118,19 +121,19 @@ GUI：设置 →「浏览器」；等价 profile YAML（`cordis.patch.yml`）：
 
 ```bash
 cd packages/browser-unified-plugin
-npm run build-pack        # tsc 编译 src -> lib/；client/client.js -> lib/client.js；npm pack 到包根
-# 或： node scripts/build-pack.mjs     （--no-pack 只编译+拷贝 client）
+npm run build-pack        # tsc 编译 src -> lib/；client/client.js -> lib/client.js；拷贝仓库 extension/；npm pack 到包根
+# 或： node scripts/build-pack.mjs     （--no-pack 只编译+拷贝 client/extension）
 ```
 
-产物：`dsh-browser-unified-0.7.3.tgz`。
+产物：`dsh-browser-unified-0.12.0-rc.1.tgz`（包内带 `extension/`，`browser_sandbox` 不配 `autoLaunchExtensionDir` 也能找到未打包扩展）。
 
 ## 安装
 
 ```bash
 cd <dsh-profile-dir>                     # 你的 dsh web profile 目录
-pnpm add ./dsh-browser-unified-0.7.3.tgz
+pnpm add ./dsh-browser-unified-0.12.0-rc.1.tgz
 # package.json:
-#   dependencies:        "dsh-browser-unified": "file:dsh-browser-unified-0.7.3.tgz"
+#   dependencies:        "dsh-browser-unified": "file:dsh-browser-unified-0.12.0-rc.1.tgz"
 #                        "browser-unified-core": "file:<abs path to packages/browser-unified-core>"
 #   dsh.profile.bundles: 加入 "dsh-browser-unified"（移除旧 @caob23/dsh-browser-control）
 # 重启 dsh web 生效（宿主与 client 半区均需重启加载）；浏览器扩展（DSH Browser Control）不变。

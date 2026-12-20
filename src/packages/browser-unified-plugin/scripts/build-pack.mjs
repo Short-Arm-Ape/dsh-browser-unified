@@ -18,7 +18,7 @@
  */
 
 import { execFileSync } from 'node:child_process'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -58,6 +58,20 @@ if (existsSync(clientSrc)) {
   console.log('\n[build-pack] copied client/client.js -> lib/client.js')
 } else {
   console.warn('\n[build-pack] WARNING: client/client.js missing — package will ship without a client half')
+}
+
+// browser_sandbox 默认要找未打包扩展目录：源码树里在 ../../extension，装进 DSH 后那个相对位置不存在。
+// 所以把仓库的 extension/ 拷进包内 extension/，安装后的 lib/../extension 就能找到（2026-12-17 Windows 回执问题 1）。
+{
+  const extSrc = path.resolve(pkgDir, '..', '..', 'extension')
+  const extDst = path.join(pkgDir, 'extension')
+  if (existsSync(path.join(extSrc, 'manifest.json'))) {
+    rmSync(extDst, { recursive: true, force: true })
+    cpSync(extSrc, extDst, { recursive: true })
+    console.log('\n[build-pack] copied ../../extension -> extension/')
+  } else if (!existsSync(path.join(extDst, 'manifest.json'))) {
+    console.warn('\n[build-pack] WARNING: ../../extension missing — browser_sandbox will need autoLaunchExtensionDir')
+  }
 }
 
 if (noPack) {

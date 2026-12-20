@@ -4,6 +4,8 @@ dist/
 *.tsbuildinfo
 packages/browser-unified-plugin/.npm-cache/
 packages/browser-unified-plugin/*.tgz
+# build-pack copies ../../extension here for the npm package
+packages/browser-unified-plugin/extension/
 .dsh/
 
 # local npm cache used during prototype verification
