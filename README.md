@@ -8,14 +8,14 @@ AGPL-3.0-only.
 
 | package | version | what it is |
 |---|---|---|
-| `dsh-browser-unified` | 0.11.55 | the plugin: 31 `browser_*` tools (27 driving a browser + 4 registry/tooling), GUI settings section |
-| `browser-unified-core` | 0.1.15 | URL policy, approval layer, bridge (vendored from upstream), guarded bridge, error classification |
+| `dsh-browser-unified` | 0.12.0-rc.1 | the plugin: 32 `browser_*` tools (28 driving a browser + 4 registry/tooling), protocol-v2 bridge, `browser_sandbox`, GUI settings section |
+| `browser-unified-core` | 0.2.0-rc.1 | URL policy, approval layer, bridge protocol v2 (vendored from upstream), guarded bridge, error classification |
 | `dsh-browser-unified-mit` | 0.1.1 | MIT edition without the bridge and without browser tools |
-| extension `DSH Browser Control` | 1.0.59 | MV3 extension; **use this repo's build**, not upstream's |
+| extension `DSH Browser Control` | 1.1.0 | MV3 extension: connection pool, window ownership, single-bridge fallback; **use this repo's build**, not upstream's |
 
 ## Install
 
-Requirements: dsh web, Edge or Chrome 116+.
+Requirements: dsh web (0.2.0-rc.1 or the 0.3.0-rc.1 line), Edge or Chrome 116+.
 
 1. **Extension** — build this repo's assets with `node src/scripts/build-release.mjs` (writes
    `dist-release/`: the three package tarballs, the extension zip and their `.sha256`), unzip the extension
@@ -26,8 +26,8 @@ Requirements: dsh web, Edge or Chrome 116+.
 
    ```bash
    dsh plugin --profile <profile> add \
-     file:/abs/path/browser-unified-core-0.1.15.tgz \
-     file:/abs/path/dsh-browser-unified-0.11.55.tgz
+     file:/abs/path/browser-unified-core-0.2.0-rc.1.tgz \
+     file:/abs/path/dsh-browser-unified-0.12.0-rc.1.tgz
    ```
 
 3. **Restart `dsh web`.** The bundled patch sets `enabled: true`, so the bridge listens on
@@ -66,11 +66,23 @@ interaction `browser_click` / `browser_type` / `browser_press` / `browser_scroll
 `browser_hold`; tabs and frames `browser_tabs` / `browser_frames` / `browser_frame_eval`;
 inspection `browser_console_log` / `browser_network_log` / `browser_network_clear` / `browser_screenshot` /
 `browser_pdf` / `browser_emulate` / `browser_permissions` / `browser_evaluate` / `browser_policy_status`;
+sandbox `browser_sandbox` (open / reset / close / status: a disposable browser with its own userDataDir,
+bridge port and screenshots directory; receipts carry `env: sandbox`);
 session `browser_info` / `browser_launch` / `browser_tools`; housekeeping `browser_cleanup`;
 project registry `browser_check_update` / `browser_design_show` / `browser_design_edit` / `browser_issues`.
 
 Navigation requests are checked against the URL policy **before** they reach the extension, so a refused
 target never touches the browser.
+
+## Backends and protocol
+
+Every `browser_*` receipt and error ends with a `backend=…` line: `extension` for the normal browser
+commands, `sandbox` for `browser_sandbox`. The sandbox backend owns the disposable instance's lifecycle;
+`browser_*` commands run on the extension backend.
+
+The bridge speaks protocol v2: an extension can connect to more than one bridge at once, each window is
+owned by the bridge that opened it, and an extension on the earlier protocol still works in
+`degraded: single-bridge` mode.
 
 ## Security model
 
@@ -88,20 +100,22 @@ target never touches the browser.
 
 ## Verified
 
-- `node src/tests/run-all.mjs` — 20 suites, exit 0. Suites use fake WebSockets and their own ports; they
+- `node src/tests/run-all.mjs` — 21 suites, exit 0. Suites use fake WebSockets and their own ports; they
   never touch a real browser.
-- Real-browser checks (Edge plus the extension under test) are manual; CI never runs a browser.
+- Real-browser checks are manual; CI never runs a browser. Checked on Windows + Edge 159 (2026-12-20):
+  tabs / read / snapshot / find / evaluate / screenshot / PDF / click / type / press / scroll, and
+  `browser_sandbox` open / reset / close in headless and headful mode.
 
 ## Layout
 
 ```
 src/packages/browser-unified-core/    AGPL core: url-policy / approval / bridge (vendored) / error map
-src/packages/browser-unified-plugin/  dsh plugin: 31 tools, client half, GUI settings section
+src/packages/browser-unified-plugin/  dsh plugin: 32 tools, client half, GUI settings section
 src/packages/browser-unified-mit/     MIT edition (no bridge, no browser tools)
 src/extension/                        MV3 extension source
 src/design/                           design entries, impact map, authorization policy
 src/upstream/                         upstream license texts only; sources pinned by SHA in upstream-baseline.json
-src/tests/                            20 regression suites + run-all.mjs
+src/tests/                            21 regression suites + run-all.mjs
 rig/                                  real-browser test rig
 ```
 

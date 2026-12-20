@@ -3,13 +3,13 @@
 让 DSH 通过本地桥（`ws://127.0.0.1:<port>/ws?token=…`）驱动**你已登录的真实浏览器**：
 导航、读正文、执行 JS、点击/输入/按键、截图/PDF、console/network 缓冲、标签页与窗口管理、视口仿真。
 
-当前版本 **1.0.20**（`manifest.json` 的 `version` 是唯一真源：`background.js` 里
+当前版本 **1.1.0**（`manifest.json` 的 `version` 是唯一真源：`background.js` 里
 `EXT_VERSION = chrome.runtime.getManifest().version`，改版本只改 manifest，别在代码里再写一份）。
 
 ## 来源与许可
 
 - **派生自上游 [caob23/dsh-browser-control](https://github.com/caob23/dsh-browser-control) 的
-  `extension/`（AGPL-3.0）**，本仓库在其之上继续修改（版本已分叉到 1.0.x 的 1.0.20）。
+  `extension/`（AGPL-3.0）**，本仓库在其之上继续修改（版本已分叉到 1.x 的 1.1.0）。
 - 因此本目录与本仓库其余部分一样按 **AGPL-3.0-only** 分发；归属矩阵与收编说明见
   [`../NOTICE.md`](../NOTICE.md)。把扩展打进 Release 时，**对应源码就是本目录**（AGPL 要求
   提供二进制就要提供对应源码 —— 这也是它必须留在仓库里的原因）。
@@ -27,6 +27,9 @@
 | 导航「完成」判定不再撞旧文档（不假成功） | `waitForNavigationComplete` |
 | div 化 SPA（淘宝 / 拼多多类）能认出可点元素 | `cursor:pointer` 样式边界扫描 |
 | 弹窗策略 / 页面异常文案分类 | `dialog` 策略、`pageExceptionText` |
+| 多桥连接池：一个扩展可同时连多个桥 | 多条 WS、`instanceId` 持久化 |
+| 窗口归属：每个窗口只归打开它的桥，跨桥操作被 `owner-mismatch` 拒绝 | `hello.windows`、`ownershipAssign` |
+| 旧协议扩展兼容 | `degraded: single-bridge` + `protocolNote` |
 
 ## 安装（手动）
 
@@ -35,7 +38,7 @@
 3. 点扩展图标：填桥的端口（默认 9777）与 token，确认状态页显示「已连接」。
    建议装在**专用浏览器配置文件**里，与日常浏览隔离。
 
-> 扩展只申请 `debugger / tabs / storage / alarms` 四个权限，并只对
+> 扩展只申请 `debugger / tabs / tabGroups / storage / alarms` 五个权限，并只对
 > `http://127.0.0.1/*`、`http://localhost/*` 申请主机权限；桥只监听回环地址。
 
 ## 发布时的 zip 形态（踩过的坑）

@@ -435,6 +435,7 @@ export declare class BridgeController {
         extensionProtocol?: number;
         protocolCompatible?: boolean;
         protocolNote?: string | null;
+        degraded?: 'single-bridge' | null;
         pairing?: {
             brandId: string;
             profileDir: string;

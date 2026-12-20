@@ -26,7 +26,7 @@ const DEFAULT_PORT = 9777;
  * 帧契约版本（与本扩展的 manifest 版本**无关**）：桥那边用它判断"两边说的是不是同一种帧"。
  * 来源：上游 v1.0.9 的口径（core 0.1.5 起我们的桥也会协商它）。缺失时旧桥按 v1 兼容处理。
  */
-const PROTOCOL_VERSION = 1;
+const PROTOCOL_VERSION = 2;
 const DEFAULT_TOKEN = 'dsh-local';
 /** 端口发现：在 [DEFAULT_PORT, DEFAULT_PORT+PORT_SCAN_COUNT) 里找桥。 */
 const PORT_SCAN_BASE = DEFAULT_PORT;
@@ -68,55 +68,36 @@ const DEFAULT_CONFIG = Object.freeze({
 });
 
 let cfg = { ...DEFAULT_CONFIG };
-let ws = null;
-let wsState = 'idle'; // idle | connecting | open
+/** @type {Map<number, BridgeLink>} port -> link (v0.12 L2 pool) */
+const links = new Map();
+let wsState = 'idle';
 let backoffAttempt = 0;
 let reconnectTimer = null;
 let heartbeatTimer = null;
 let helloInfo = null;
 let lastError = null;
-/** 本次 service worker 生命周期内探测到的桥端口；连接断开后失效以便重新探测。 */
 let discoveredPort = null;
-/** 探测过程的可读说明（popup 展示：扫了哪些候选、命中哪个、为什么没命中）。 */
 let lastProbeNote = null;
-/** 防止心跳/alarm/消息并发触发多次端口扫描。 */
 let connectInFlight = false;
-/** True after the user clicks 断开连接 in the popup; blocks auto-reconnect
- *  until they click 立即连接 again. Reset on browser restart. */
 let manualDisconnect = false;
+let instanceId = null;
+let windowOwners = Object.create(null);
 
 /** Tab ids we hold a persistent debugger attachment on. Detach only on
  *  explicit disconnect, tab close, or DevTools stealing the tab. */
 const attachedTabs = new Set();
 
-/** Per-tab ring buffer of CDP `Runtime.consoleAPICalled` entries since attach.
- *  Map<tabId, Array<entry>>. Entries are capped at 500 per tab; older entries
- *  shift off. A new attach bumps the tab's generation so stale entries queued
- *  before re-attach are not surfaced as if they were current. */
+/** Per-tab ring buffer of CDP Runtime.consoleAPICalled entries since attach. */
 const consoleLog = new Map();
-/** Bumped on every re-attach so entries recorded against an old generation are
- *  dropped. Map<tabId, number>. */
 const tabBufferGenerations = new Map();
-/** Per-tab in-flight network entries keyed by `Network.requestId`; merged
- *  across `requestWillBeSent` / `responseReceived` / `loadingFinished` /
- *  `loadingFailed`. Map<tabId, Map<requestId, entry>>. */
+/** Per-tab in-flight network entries keyed by Network.requestId. */
 const networkLog = new Map();
 
-/**
- * Native dialog (alert/confirm/prompt) auto-answer policy. 'accept' answers
- * every dialog as OK (prompt uses defaultText), 'dismiss' cancels, 'manual'
- * leaves dialogs open. A command can pass params.dialogPolicy to override for
- * that call's duration; the default is accept so automation never deadlocks.
- */
 let dialogPolicy = 'accept';
-/** Dialogs answered since attach, surfaced in results for verification. */
 const dialogLog = [];
-
-/* ------------------------------------------------------------------ config */
 
 async function loadConfig() {
 	const stored = await chrome.storage.local.get(Object.keys(DEFAULT_CONFIG));
-	// v1→v2 migration: convert old serverUrl to port.
 	if (stored.serverUrl && stored.port === undefined) {
 		try {
 			stored.port = new URL(stored.serverUrl).port ? Number(new URL(stored.serverUrl).port) : DEFAULT_PORT;
@@ -124,11 +105,9 @@ async function loadConfig() {
 		delete stored.serverUrl;
 	}
 	cfg = { ...DEFAULT_CONFIG, ...stored };
-	// v3→v4: 对话框默认行为持久化在 storage 里，启动时套用（运行时可被 dialog 命令临时覆盖）。
 	applyDialogPolicy(cfg.dialogPolicy);
 }
 
-/** 套用一档对话框策略（非法值忽略）；返回实际生效的值。 */
 function applyDialogPolicy(value) {
 	if (value === 'accept' || value === 'dismiss' || value === 'manual') dialogPolicy = value;
 	return dialogPolicy;
@@ -141,8 +120,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
 		if (key === 'dialogPolicy') applyDialogPolicy(change.newValue);
 	}
 });
-
-/* ------------------------------------------------------------ ws lifecycle */
 
 function setBadge(text, color) {
 	try {
@@ -160,190 +137,246 @@ function setState(state) {
 	else setBadge('OFF', '#6b7280');
 }
 
-function send(obj) {
-	if (!ws || ws.readyState !== WebSocket.OPEN) return false;
-	ws.send(JSON.stringify(obj));
-	return true;
+
+function bridgeIdFor(port) { return 'port:' + String(port); }
+
+function refreshAggregateState() {
+  let anyOpen = false, anyConnecting = false, firstOpenPort = null, err = null;
+  for (const link of links.values()) {
+    if (link.state === 'open') { anyOpen = true; if (firstOpenPort === null) firstOpenPort = link.port; }
+    else if (link.state === 'connecting') anyConnecting = true;
+    if (link.lastError) err = link.lastError;
+  }
+  discoveredPort = firstOpenPort;
+  lastError = err;
+  setState(anyOpen ? 'open' : (anyConnecting ? 'connecting' : 'idle'));
+}
+
+function send(obj, link) {
+  const target = link || [...links.values()].find((l) => l.state === 'open' && l.ws && l.ws.readyState === WebSocket.OPEN);
+  if (!target || !target.ws || target.ws.readyState !== WebSocket.OPEN) return;
+  try { target.ws.send(JSON.stringify(obj)); } catch (e) { /* ignore */ }
 }
 
 function scheduleReconnect() {
-	if (manualDisconnect || !cfg.autoConnect) return;
-	const delay = Math.min(MAX_BACKOFF_MS, 1000 * 2 ** backoffAttempt);
-	backoffAttempt += 1;
-	clearTimeout(reconnectTimer);
-	reconnectTimer = setTimeout(connect, delay);
+  if (manualDisconnect || !cfg.autoConnect) return;
+  if (reconnectTimer) return;
+  const delay = Math.min(MAX_BACKOFF_MS, 1000 * Math.pow(2, backoffAttempt++));
+  reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, delay);
 }
 
-/* --------------------------------------------------------- port discovery */
-
-/**
- * 候选端口顺序：用户设置的端口 → 上次命中的端口 → 9777..9786。
- * 去重并过滤非法值；顺序即优先级。
- */
 function portCandidates() {
-	const out = [];
-	const push = (port) => {
-		const n = Number(port);
-		if (!Number.isInteger(n) || n < 1024 || n > 65535) return;
-		if (!out.includes(n)) out.push(n);
-	};
-	push(cfg.port);
-	push(cfg.lastKnownPort);
-	for (let i = 0; i < PORT_SCAN_COUNT; i += 1) push(PORT_SCAN_BASE + i);
-	return out;
+  const out = [];
+  const pushPort = (port) => {
+    const n = Number(port);
+    if (!Number.isInteger(n) || n < 1024 || n > 65535) return;
+    if (!out.includes(n)) out.push(n);
+  };
+  pushPort(cfg.port);
+  pushPort(cfg.lastKnownPort);
+  for (let i = 0; i < PORT_SCAN_COUNT; i += 1) pushPort(PORT_SCAN_BASE + i);
+  return out;
 }
 
-/**
- * 探测一个端口上是不是 DSH 桥：`GET /api/status`（该端点自带 CORS 头、不需要 token，
- * 所以能区分“没有桥”和“token 不对”——后者会走到 WS 握手才失败）。
- * @returns {Promise<{port:number, extensionConnected:boolean}|null>}
- */
 async function probeBridge(port) {
-	const controller = new AbortController();
-	const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
-	try {
-		const res = await fetch(`http://127.0.0.1:${port}/api/status`, {
-			signal: controller.signal,
-			cache: 'no-store',
-		});
-		if (!res.ok) return null;
-		const body = await res.json();
-		if (body && body.ok === true && typeof body.port === 'number'
-			&& typeof body.wsUrl === 'string' && body.wsUrl.includes('/ws')
-			&& 'extensionConnected' in body) {
-			return { port, extensionConnected: body.extensionConnected === true };
-		}
-		return null;
-	} catch {
-		return null;
-	} finally {
-		clearTimeout(timer);
-	}
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), PROBE_TIMEOUT_MS);
+  try {
+    const res = await fetch('http://127.0.0.1:' + port + '/api/status', { signal: controller.signal, cache: 'no-store' });
+    if (!res.ok) return null;
+    const body = await res.json();
+    if (body && body.ok === true && typeof body.port === 'number' && typeof body.wsUrl === 'string' && body.wsUrl.includes('/ws') && 'extensionConnected' in body) {
+      return { port, extensionConnected: body.extensionConnected === true };
+    }
+    return null;
+  } catch (e) { return null; } finally { clearTimeout(timer); }
 }
 
-/**
- * 依次探测候选端口，命中即记住（并持久化为 lastKnownPort，供下次优先尝试）。
- * @returns {Promise<number|null>} 命中的端口，全部未命中则 null。
- */
-async function discoverBridge() {
-	const candidates = portCandidates();
-	const tried = [];
-	for (const port of candidates) {
-		const hit = await probeBridge(port);
-		tried.push(hit ? `${port}✓` : `${port}✗`);
-		if (hit) {
-			discoveredPort = port;
-			lastProbeNote = `扫描 ${candidates[0]} 起：命中 ${port}（第 ${tried.length} 个候选；${tried.join(' ')}）`;
-			if (cfg.lastKnownPort !== port) {
-				cfg.lastKnownPort = port;
-				try { await chrome.storage.local.set({ lastKnownPort: port }); } catch { /* 存储失败不影响本次连接 */ }
-			}
-			return port;
-		}
-	}
-	discoveredPort = null;
-	lastProbeNote = `扫描 ${candidates.length} 个候选全部未命中：${tried.join(' ')}（桥可能未启用，或 dsh 侧端口不在此范围内）`;
-	return null;
+async function discoverAllBridges() {
+  const candidates = portCandidates();
+  const tried = [];
+  const hits = [];
+  for (const port of candidates) {
+    const hit = await probeBridge(port);
+    tried.push(hit ? (String(port) + ' ok') : (String(port) + ' miss'));
+    if (hit) hits.push(port);
+  }
+  if (hits.length === 0) {
+    discoveredPort = null;
+    lastProbeNote = 'scan ' + candidates.length + ' candidates, none hit: ' + tried.join(' ');
+    return [];
+  }
+  lastProbeNote = 'hit ' + hits.length + ' bridges: ' + hits.join(',') + ' (' + tried.join(' ') + ')';
+  const primary = hits[0];
+  if (cfg.lastKnownPort !== primary) {
+    cfg.lastKnownPort = primary;
+    try { await chrome.storage.local.set({ lastKnownPort: primary }); } catch (e) { /* ignore */ }
+  }
+  return hits;
+}
+
+async function ensureInstanceId() {
+  if (typeof instanceId === 'string' && instanceId.length > 0) return instanceId;
+  try {
+    const stored = await chrome.storage.local.get(['instanceId']);
+    if (typeof stored.instanceId === 'string' && stored.instanceId.length > 0) {
+      instanceId = stored.instanceId;
+      return instanceId;
+    }
+  } catch (e) { /* ignore */ }
+  instanceId = (crypto && crypto.randomUUID) ? crypto.randomUUID() : ('id-' + Date.now() + '-' + Math.random().toString(16).slice(2));
+  try { await chrome.storage.local.set({ instanceId: instanceId }); } catch (e) { /* ignore */ }
+  return instanceId;
+}
+
+async function listWindowsForHello() {
+  try {
+    const wins = await chrome.windows.getAll({});
+    return (wins || []).map((w) => ({ id: w.id, focused: w.focused === true }));
+  } catch (e) { return []; }
+}
+
+async function sendHello(link) {
+  const ua = navigator.userAgent;
+  const name = /Edg\//.test(ua) ? 'edge' : /Chrome\//.test(ua) ? 'chrome' : 'chromium';
+  const versionMatch = ua.match(/(?:Edg|Chrome)\/([\d.]+)/);
+  helloInfo = { name: name, version: versionMatch ? versionMatch[1] : 'unknown', ua: ua };
+  const id = await ensureInstanceId();
+  const windows = await listWindowsForHello();
+  for (const w of windows) {
+    const key = String(w.id);
+    if (!windowOwners[key]) {
+      windowOwners[key] = { bridgeId: link.bridgeId, port: link.port, claimedAt: new Date().toISOString() };
+    }
+  }
+  send({ type: 'hello', client: 'dsh-browser-extension', version: EXT_VERSION, protocol: PROTOCOL_VERSION, instanceId: id, extensionId: chrome.runtime.id, browser: helloInfo, windows: windows }, link);
+}
+
+function attachSocket(link, sock) {
+  link.ws = sock;
+  sock.onopen = () => {
+    if (link.ws !== sock) return;
+    backoffAttempt = 0;
+    link.lastError = null;
+    link.state = 'open';
+    refreshAggregateState();
+    startHeartbeat();
+    void sendHello(link);
+  };
+  sock.onmessage = (ev) => {
+    if (link.ws !== sock || typeof ev.data !== 'string') return;
+    let msg;
+    try { msg = JSON.parse(ev.data); } catch (e) { return; }
+    handleBridgeMessage(msg, link);
+  };
+  sock.onclose = () => {
+    if (link.ws !== sock) return;
+    link.ws = null;
+    link.state = 'idle';
+    links.delete(link.port);
+    refreshAggregateState();
+    if ([...links.values()].every((l) => l.state !== 'open')) stopHeartbeat();
+    scheduleReconnect();
+  };
+  sock.onerror = () => {};
+}
+
+async function connectOne(port) {
+  if (links.has(port)) {
+    const existing = links.get(port);
+    if (existing.state === 'open' || existing.state === 'connecting') return;
+  }
+  const link = { port: port, bridgeId: bridgeIdFor(port), ws: null, state: 'connecting', lastError: null };
+  links.set(port, link);
+  refreshAggregateState();
+  let url;
+  try { url = new URL('ws://127.0.0.1:' + port + '/ws'); }
+  catch (err) { link.lastError = 'bad port: ' + err.message; link.state = 'idle'; links.delete(port); refreshAggregateState(); return; }
+  url.searchParams.set('token', cfg.token);
+  let sock;
+  try { sock = new WebSocket(url.toString()); }
+  catch (err) { link.lastError = err.message; link.state = 'idle'; links.delete(port); refreshAggregateState(); return; }
+  attachSocket(link, sock);
 }
 
 async function connect() {
-	if (wsState === 'open' || wsState === 'connecting') return;
-	clearTimeout(reconnectTimer);
-	if (manualDisconnect || !cfg.autoConnect) return;
-	if (connectInFlight) return;
-
-	connectInFlight = true;
-	setState('connecting');
-	let port = discoveredPort;
-	try {
-		if (port === null) port = await discoverBridge();
-	} finally {
-		connectInFlight = false;
-	}
-	if (port === null) {
-		lastError = lastProbeNote ?? '未找到本地桥';
-		setState('idle');
-		scheduleReconnect();
-		return;
-	}
-
-	let url;
-	try {
-		url = new URL(`ws://127.0.0.1:${port}/ws`);
-	} catch (err) {
-		lastError = `端口无法解析: ${err.message}`;
-		setState('idle');
-		return;
-	}
-	url.searchParams.set('token', cfg.token);
-
-	let sock;
-	try {
-		sock = new WebSocket(url.toString());
-	} catch (err) {
-		lastError = err.message;
-		setState('idle');
-		scheduleReconnect();
-		return;
-	}
-	ws = sock;
-
-	sock.onopen = () => {
-		if (sock !== ws) return;
-		backoffAttempt = 0;
-		lastError = null;
-		setState('open');
-		startHeartbeat();
-		sendHello();
-	};
-	sock.onmessage = (ev) => {
-		if (sock !== ws || typeof ev.data !== 'string') return;
-		let msg;
-		try { msg = JSON.parse(ev.data); } catch { return; }
-		handleBridgeMessage(msg);
-	};
-	sock.onclose = () => {
-		if (sock !== ws) return;
-		stopHeartbeat();
-		ws = null;
-		// 桥可能换了端口：下一次重连重新探测（lastKnownPort 仍会优先尝试）。
-		discoveredPort = null;
-		setState('idle');
-		scheduleReconnect();
-	};
-	sock.onerror = () => { /* onclose always follows */ };
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  if (manualDisconnect || !cfg.autoConnect) return;
+  if (connectInFlight) return;
+  connectInFlight = true;
+  refreshAggregateState();
+  try {
+    const ports = await discoverAllBridges();
+    if (ports.length === 0) {
+      lastError = lastProbeNote || 'no local bridge';
+      refreshAggregateState();
+      scheduleReconnect();
+      return;
+    }
+    for (const port of ports) await connectOne(port);
+  } finally { connectInFlight = false; }
 }
 
 function disconnectNow() {
-	clearTimeout(reconnectTimer);
-	stopHeartbeat();
-	if (ws) {
-		const sock = ws;
-		ws = null;
-		sock.onclose = null;
-		try { sock.close(); } catch { /* ignore */ }
-	}
-	detachAll();
-	setState('idle');
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  stopHeartbeat();
+  for (const link of [...links.values()]) {
+    const sock = link.ws;
+    link.ws = null;
+    link.state = 'idle';
+    if (sock) { sock.onclose = null; try { sock.close(); } catch (e) {} }
+  }
+  links.clear();
+  detachAll();
+  refreshAggregateState();
 }
 
 function startHeartbeat() {
-	stopHeartbeat();
-	heartbeatTimer = setInterval(() => send({ type: 'ping', t: Date.now() }), HEARTBEAT_MS);
+  stopHeartbeat();
+  heartbeatTimer = setInterval(() => {
+    for (const link of links.values()) {
+      if (link.state === 'open') send({ type: 'ping', t: Date.now() }, link);
+    }
+  }, HEARTBEAT_MS);
 }
 
 function stopHeartbeat() {
-	if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
+  if (heartbeatTimer) { clearInterval(heartbeatTimer); heartbeatTimer = null; }
 }
 
-function sendHello() {
-	const ua = navigator.userAgent;
-	const name = /Edg\//.test(ua) ? 'edge' : /Chrome\//.test(ua) ? 'chrome' : 'chromium';
-	const versionMatch = ua.match(/(?:Edg|Chrome)\/([\d.]+)/);
-	helloInfo = { name, version: versionMatch ? versionMatch[1] : 'unknown', ua };
-	// extensionId 是桥唯一能拿到的稳定身份：浏览器侧没有"我在哪个 profile"的接口，
-	// 也读不了 edge://version（scheme 被拦）。桥拿这个 id 去磁盘反查 profile。
-	send({ type: 'hello', client: 'dsh-browser-extension', version: EXT_VERSION, protocol: PROTOCOL_VERSION, browser: helloInfo, extensionId: chrome.runtime.id });
+async function assertWindowOwner(params, link) {
+  if (!link) return;
+  let windowId = null;
+  const tabId = params && typeof params.tabId === 'number' ? params.tabId : null;
+  if (tabId !== null) {
+    try { const tab = await chrome.tabs.get(tabId); windowId = tab.windowId; } catch (e) { return; }
+  } else if (params && typeof params.windowId === 'number') {
+    windowId = params.windowId;
+  } else {
+    try { const focused = await chrome.windows.getLastFocused(); windowId = focused && focused.id; } catch (e) { return; }
+  }
+  if (windowId === null || windowId === undefined) return;
+  const key = String(windowId);
+  const existing = windowOwners[key];
+  if (!existing) {
+    windowOwners[key] = { bridgeId: link.bridgeId, port: link.port, claimedAt: new Date().toISOString() };
+    return;
+  }
+  if (existing.bridgeId !== link.bridgeId) {
+    throw new Error('owner-mismatch: window ' + windowId + ' belongs to bridge ' + existing.bridgeId + ' (port ' + existing.port + ', claimed ' + existing.claimedAt + '). Use that bridge, or reassign the window in the extension popup.');
+  }
+}
+
+function setWindowOwner(windowId, bridgeId, port) {
+  windowOwners[String(windowId)] = { bridgeId: bridgeId, port: port, claimedAt: new Date().toISOString() };
+}
+
+function ownershipSnapshot() {
+  return Object.entries(windowOwners).map(([windowId, info]) => ({
+    windowId: Number(windowId), bridgeId: info.bridgeId, port: info.port, claimedAt: info.claimedAt,
+  }));
 }
 
 /* Alarm keeps the SW alive for reconnect even without user events. */
@@ -357,24 +390,24 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 
 /* ------------------------------------------------------------- dispatching */
 
-function handleBridgeMessage(msg) {
-	if (msg.type === 'ping') { send({ type: 'pong', t: msg.t }); return; }
+function handleBridgeMessage(msg, link) {
+	if (msg.type === 'ping') { send({ type: 'pong', t: msg.t }, link); return; }
 	if (msg.type === 'command' && typeof msg.id === 'string') {
-		runCommand(msg.command, msg.params ?? {})
-			// 回给桥之前统一过一遍 `toWellFormed`：页面文本可能是被截断切出的半个 emoji，
-			// 孤立代理项会让模型侧拒收整个请求体（上游 issue #26）。源头截断点也改用
-			// clipWellFormed，这里是最后一道保险。
-			.then((result) => send({ type: 'result', id: msg.id, ok: true, result: wellFormedDeep(result) }))
-			.catch((err) => send({ type: 'result', id: msg.id, ok: false, error: toWellFormed(String((err && err.message) || err)) }));
+		runCommand(msg.command, msg.params ?? {}, link)
+			.then((result) => send({ type: 'result', id: msg.id, ok: true, result: wellFormedDeep(result) }, link))
+			.catch((err) => send({ type: 'result', id: msg.id, ok: false, error: toWellFormed(String((err && err.message) || err)) }, link));
 	}
 }
 
-async function runCommand(command, params) {
+async function runCommand(command, params, link) {
 	await ensureHardLock();
 	await ensureHoldState();
 	await ensureRefState();
 	const handler = COMMANDS[command];
 	if (!handler) throw new Error(`unknown command: ${command}`);
+	// v0.12 L2：窗口归属校验（在策略之后由宿主做；扩展侧先挡跨桥误操作）
+	const skipOwner = command === 'ping' || command === 'browser_info' || command === 'lock.status' || command === 'lock.set' || command === 'hold.config' || command === 'focus.config' || command === 'dialog.config';
+	if (!skipOwner) await assertWindowOwner(params, link);
 	// 硬锁：扩展照常连着，但除了身份/状态查询之外一律拒绝 —— 解锁只能由用户在扩展图标里做。
 	if (hardLocked && !HARD_LOCK_ALLOWED.has(command)) {
 		throw new Error('浏览器扩展已被用户在本地锁定，拒绝一切操作。请在浏览器右上角的扩展图标里解除锁定后再试。');
@@ -3763,7 +3796,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 				locked: hardLocked === true,
 				discoveredPort,
 				lastProbeNote,
-				scanRange: `${PORT_SCAN_BASE}–${PORT_SCAN_BASE + PORT_SCAN_COUNT - 1}`,
+				scanRange: String(PORT_SCAN_BASE) + '-' + String(PORT_SCAN_BASE + PORT_SCAN_COUNT - 1),
+				protocol: PROTOCOL_VERSION,
+				instanceId: instanceId,
+				links: [...links.values()].map((l) => ({ port: l.port, bridgeId: l.bridgeId, state: l.state })),
+				ownership: ownershipSnapshot(),
 			});
 		});
 		return true;
@@ -3797,6 +3834,17 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		if (tried !== null) start();
 		else loadConfig().then(start);
 		return true;
+	}
+	if (msg?.type === 'ownershipAssign') {
+		const windowId = Number(msg.windowId);
+		const port = Number(msg.port);
+		if (!Number.isInteger(windowId) || !Number.isInteger(port)) {
+			sendResponse({ ok: false, error: 'windowId and port required' });
+			return false;
+		}
+		setWindowOwner(windowId, bridgeIdFor(port), port);
+		sendResponse({ ok: true, ownership: ownershipSnapshot() });
+		return false;
 	}
 	if (msg?.type === 'disconnect') {
 		manualDisconnect = true;

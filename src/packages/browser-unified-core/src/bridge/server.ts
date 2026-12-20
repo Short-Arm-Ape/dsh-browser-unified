@@ -42,7 +42,7 @@ const WS_GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
  * 本桥说的线协议版本。与包版本分开：扩展新一个补丁版照样能用，但**帧契约不同**就必须亮灯。
  * （与上游 v1.0.9 的 `protocol` 字段同口径；我们没有该字段的旧扩展一律按 v1 兼容处理。）
  */
-export const BRIDGE_PROTOCOL_VERSION = 1
+export const BRIDGE_PROTOCOL_VERSION = 2
 /** Per-command ceiling when the caller passes none. */
 export const DEFAULT_COMMAND_TIMEOUT_MS = 60_000
 /** Hard ceiling accepted from callers; longer waits cannot be expressed. */
@@ -64,6 +64,16 @@ export interface BridgeHello {
   readonly extensionId?: string
   /** 扩展声明的帧契约版本；缺失＝0（早于版本协商的扩展）。 */
   readonly protocol?: number
+  /**
+   * v2：扩展实例 id（一次安装一份，落在 chrome.storage.local）。
+   * 归属表按 instanceId 记账；不等于 extensionId。
+   * 旧扩展不带此字段时，桥会按 extensionId+端口造临时 id（见 normalizeHello）。
+   */
+  readonly instanceId?: string
+  /** v2：hello 时扩展申报的窗口列表，供首轮认领。 */
+  readonly windows?: ReadonlyArray<{ readonly id: number; readonly focused?: boolean }>
+  /** v2：instanceId 是否由桥侧合成（旧扩展降级）。 */
+  readonly instanceIdSynthetic?: boolean
 }
 
 /** Snapshot of the link and in-flight work, served verbatim on `/api/status`. */
@@ -80,6 +90,11 @@ export interface BridgeServerStatus {
   /** 两边帧契约是否对得上；对不上时 `protocolNote` 说明原因。 */
   readonly protocolCompatible: boolean
   readonly protocolNote: string | null
+  /**
+   * v0.12 L2：旧扩展（protocol < 2）连上 v2 桥时的降级标记。
+   * single-bridge = 单桥可用，但不能并行驱动两个窗口（DESIGN 5.3 / A7）。
+   */
+  readonly degraded: 'single-bridge' | null
   readonly pendingCommands: number
   readonly lastError: string | undefined
   /**
@@ -177,19 +192,49 @@ export interface BridgeServerOptions {
  * `protocol: 1`（rig 里 hello 帧也确实是 1），桥却在落库时把它丢了，协议协商从来没真正生效过。
  * 手抄字段这种活最容易漏，所以抽成纯函数并单测。
  */
-export function normalizeHello(msg: Record<string, unknown>): BridgeHello {
+export function normalizeHello(msg: Record<string, unknown>, options: { port?: number } = {}): BridgeHello {
   const browser = (msg.browser ?? { name: 'unknown', version: 'unknown', ua: '' }) as BridgeHello['browser']
   const protocol = typeof msg.protocol === 'number' && Number.isFinite(msg.protocol) && msg.protocol >= 0
     ? Math.trunc(msg.protocol)
     : undefined
+  const extensionId = typeof msg.extensionId === 'string' && msg.extensionId.length > 0 ? msg.extensionId : undefined
+  let instanceId = typeof msg.instanceId === 'string' && msg.instanceId.length > 0 ? msg.instanceId : undefined
+  let instanceIdSynthetic = false
+  // 旧扩展没有 instanceId ⇒ 按 extensionId + 端口造临时 id（DESIGN §5.1）。
+  if (instanceId === undefined) {
+    const portPart = typeof options.port === 'number' ? String(options.port) : 'unknown-port'
+    instanceId = `legacy:${extensionId ?? 'unknown'}:${portPart}`
+    instanceIdSynthetic = true
+  }
+  const windowsRaw = Array.isArray(msg.windows) ? msg.windows : undefined
+  const windows = windowsRaw === undefined ? undefined : windowsRaw
+    .map((entry) => {
+      if (entry === null || typeof entry !== 'object') return undefined
+      const id = Number((entry as { id?: unknown }).id)
+      if (!Number.isInteger(id)) return undefined
+      const focused = (entry as { focused?: unknown }).focused
+      return {
+        id,
+        ...(typeof focused === 'boolean' ? { focused } : {}),
+      }
+    })
+    .filter((entry): entry is { id: number; focused?: boolean } => entry !== undefined)
   return {
     client: typeof msg.client === 'string' ? msg.client : 'unknown',
     version: typeof msg.version === 'string' ? msg.version : 'unknown',
     browser,
     ...(protocol === undefined ? {} : { protocol }),
-    ...(typeof msg.extensionId === 'string' && msg.extensionId.length > 0 ? { extensionId: msg.extensionId } : {}),
+    ...(extensionId === undefined ? {} : { extensionId }),
+    instanceId,
+    ...(instanceIdSynthetic ? { instanceIdSynthetic: true } : {}),
+    ...(windows !== undefined && windows.length > 0 ? { windows } : {}),
   }
 }
+
+/** DESIGN §5.3 单桥降级文案（A7 验收要同时看见 degraded + protocolNote）。 */
+export const SINGLE_BRIDGE_PROTOCOL_NOTE =
+  '扩展协议 v1：只支持单桥。第二个桥连上来会把第一个顶掉（这是浏览器侧行为，不是桥的策略）。要并行驱动两个窗口，请升级扩展包到支持 v2 的版本。'
+
 
 /** Agent scratch-file convention: `__name.mjs`-style temp artifacts at the top level only. */
 const SCRATCH_FILE_PATTERN = /^__[^/\\]+\.(mjs|cjs|js|png|jpg|jpeg)$/i
@@ -283,6 +328,7 @@ export class BridgeServer {
       extensionProtocol: this.hello?.protocol ?? 0,
       protocolCompatible: this.protocolNote === null,
       protocolNote: this.protocolNote,
+      degraded: this.degradedMode,
       pendingCommands: this.pending.size,
       lastError: this.lastError,
       handshakeRejects: { ...this.handshakeRejects },
@@ -418,15 +464,25 @@ export class BridgeServer {
    * 协议不匹配的说明，或 null（能对话）。**声明 0/缺失的老扩展按 v1 兼容处理**：
    * 它能答本桥发过的每一条命令，为了一处形式上的缺口把可用装置判死并不值得。
    */
+  private get degradedMode(): 'single-bridge' | null {
+    if (this.hello === undefined) return null
+    const theirs = this.hello.protocol ?? 0
+    // protocol 缺失或 < 2：单桥降级（DESIGN §5.3）。桥仍提供服务，只是不能并行。
+    if (theirs < 2) return 'single-bridge'
+    return null
+  }
+
   private get protocolNote(): string | null {
     if (this.hello === undefined) return null
     const theirs = this.hello.protocol ?? 0
-    if (theirs === 0) return null
     if (theirs > BRIDGE_PROTOCOL_VERSION) {
       return `扩展声明协议 v${theirs}，本桥只支持到 v${BRIDGE_PROTOCOL_VERSION} —— 请升级 dsh 插件，否则新命令会报「未知命令」`
     }
-    if (theirs < BRIDGE_PROTOCOL_VERSION) {
-      return `扩展协议 v${theirs} 低于本桥 v${BRIDGE_PROTOCOL_VERSION} —— 旧扩展可能缺少新命令，必要时重新下载扩展包`
+    if (theirs < 2) {
+      const synthetic = this.hello.instanceIdSynthetic === true
+        ? '（旧扩展未带 instanceId，桥已按 extensionId+端口合成临时 id。）'
+        : ''
+      return SINGLE_BRIDGE_PROTOCOL_NOTE + synthetic
     }
     return null
   }
@@ -768,12 +824,14 @@ export class BridgeServer {
       return
     }
     if (msg.type === 'hello') {
-      this.hello = normalizeHello(msg as unknown as Record<string, unknown>)
+      this.hello = normalizeHello(msg as unknown as Record<string, unknown>, { port: this.options.port })
       // 历史留档：断开后 `hello` 变 undefined，但"曾经连上过什么版本"是诊断
       // 「升级扩展后没生效」「连上过又掉了」的唯一依据。
       this.lastHello = { ...this.hello, at: new Date().toISOString() }
       this.log(`hello: client=${this.hello.client} v${this.hello.version} browser=${this.hello.browser.name} ${this.hello.browser.version}`
-        + `${this.hello.extensionId !== undefined ? ` id=${this.hello.extensionId}` : ''}`)
+        + `${this.hello.extensionId !== undefined ? ` id=${this.hello.extensionId}` : ''}`
+        + ` protocol=${this.hello.protocol ?? 0} instanceId=${this.hello.instanceId ?? '?'}`
+        + `${this.degradedMode !== null ? ` degraded=${this.degradedMode}` : ''}`)
       return
     }
     if (msg.type === 'pong') return

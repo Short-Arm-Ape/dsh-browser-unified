@@ -53,6 +53,7 @@ const DEFAULT_RESIDENT = [
   'browser_snapshot',
   'browser_screenshot',
   'browser_launch',
+  'browser_sandbox',
   'browser_tools',
   // 问题登记簿必须常驻：会话首次调用/列表有变化时都会提示模型去查或去提，
   // 若它躺在默认隐藏的 registry 组里，那句提示就等于指着一个看不见的工具（真机验收时发现）。
@@ -310,7 +311,7 @@ export function applyBuddyFeatures(options) {
    */
   const READ_ONLY_TOOLS = new Set([
     'browser_read', 'browser_find', 'browser_snapshot', 'browser_screenshot', 'browser_wait',
-    'browser_info', 'browser_policy_status', 'browser_permissions', 'browser_console_log',
+    'browser_info', 'browser_sandbox', 'browser_policy_status', 'browser_permissions', 'browser_console_log',
     'browser_network_log', 'browser_frames', 'browser_tools', 'browser_issues',
     'browser_design_show', 'browser_check_update',
   ])

@@ -131,7 +131,7 @@ console.log('\n[4] browser_evaluate：不再硬砍 300 字符')
 {
 	const long = 'x'.repeat(5000)
 	const text = renderText('browser_evaluate', { expression: '1' }, { tabId: 7, json: long })
-	check('5000 字符完整返回', text.length === 5000, `实际 ${text.length}`)
+	check('5000 字符完整返回', text.startsWith(long) && text.endsWith('\nbackend=extension'), `实际 ${text.length}`)
 	const huge = renderText('browser_evaluate', { expression: '1' }, { tabId: 7, json: 'y'.repeat(30_000) })
 	check('超长时明确标注截断（而不是静默）', huge.includes('已截断') && huge.length > 15_000, `实际 ${huge.length}`)
 }
@@ -423,9 +423,9 @@ console.log('\n[8] 2026-10-09 修的模型可见契约（bi-015 / bi-016 / F-1 /
 	}
 
 	// 工具面总数（防止新增工具被分层名单漏掉时无人发现）。
-	// 31 = 27 + 2026-10-13 吸收上游 v1.0.9 的 3 个（find/dialog/info）+ 2026-10-17 的 browser_hold。
+	// 32 = 27 + 2026-10-13 吸收上游 v1.0.9 的 3 个（find/dialog/info）+ 2026-10-17 的 browser_hold。
 	const browserTools = [...tools.keys()].filter((n) => n.startsWith('browser_'))
-	check('宿主侧 browser_* 工具数 = 31（含 find/dialog/info 与 browser_hold）', browserTools.length === 31, `${browserTools.length}: ${browserTools.join(',')}`)
+	check('宿主侧 browser_* 工具数 = 32（含 find/dialog/info/hold 与 browser_sandbox）', browserTools.length === 32, `${browserTools.length}: ${browserTools.join(',')}`)
 	for (const merged of ['browser_tools', 'browser_frames', 'browser_frame_eval']) {
 		check(`合并进来的 ${merged} 已注册`, browserTools.includes(merged))
 	}

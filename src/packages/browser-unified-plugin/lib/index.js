@@ -29,6 +29,8 @@ import { applyUnifiedTools, currentPluginVersion, loadIssues } from './unified-t
 import { safeDefineTool, sliceWellFormed as sliceWellFormedImpl } from './well-formed.js';
 // 原 dsh-browser-buddy 的能力（de-036 合并）：工具面分层 / 状态注入 / 调用即唤醒 / 登记簿送达
 // + browser_tools / browser_frames / browser_frame_eval。
+import { BrowserSandbox, findDefaultSandboxExtensionDir } from './sandbox.js';
+import { ExtensionBackend, SandboxBackend, createBackendRegistry, installBackendReceiptTags, } from './backend.js';
 import { applyBuddyFeatures } from './buddy.js';
 import { navBridgeTimeout, pageBridgeTimeout } from './nav-budget.js';
 import { CONTENT_SETTING, DEFAULT_PERMISSION_POLICY_ENTRIES, chromiumTime, readOriginPermissions, readPermissionStoreTolerant } from './permissions.js';
@@ -916,6 +918,7 @@ export class BridgeController {
             extensionProtocol: this.server?.status.extensionProtocol,
             protocolCompatible: this.server?.status.protocolCompatible,
             protocolNote: this.server?.status.protocolNote ?? null,
+            degraded: this.server?.status.degraded ?? null,
             pairing: pairing === undefined ? undefined : {
                 brandId: pairing.brandId,
                 profileDir: pairing.profileDir,
@@ -2053,7 +2056,7 @@ export function permissionReport(input) {
     lines.push('本次为**只读**：我没有替你点任何气泡（也不会未经你配置就代答）。');
     return lines.join('\n');
 }
-function applyBrowserTools(ctx, controller, getConfig) {
+function applyBrowserTools(ctx, controller, getConfig, backends) {
     ctx.systemPrompt.section({
         name: 'tool:browser',
         order: 112,
@@ -2592,6 +2595,7 @@ function applyBrowserTools(ctx, controller, getConfig) {
                     extensionProtocol: { type: 'number', required: true },
                     protocolCompatible: { type: 'boolean', required: true },
                     protocolNote: { type: 'string' },
+                    degraded: { type: 'string' },
                     port: { type: 'number' },
                     urlMode: { type: 'string', required: true },
                     /** 扩展侧的窗口/标签移除取证（2026-11-18：Edge 窗口自己没了却查不出来）。 */
@@ -2626,6 +2630,7 @@ function applyBrowserTools(ctx, controller, getConfig) {
                 extensionProtocol: typeof s.extensionProtocol === 'number' ? s.extensionProtocol : 0,
                 protocolCompatible: s.protocolCompatible !== false,
                 ...(typeof s.protocolNote === 'string' && s.protocolNote.length > 0 ? { protocolNote: s.protocolNote } : {}),
+                ...(s.degraded === 'single-bridge' ? { degraded: 'single-bridge' } : {}),
                 ...(typeof s.boundPort === 'number' ? { port: s.boundPort } : {}),
                 urlMode: typeof s.urlMode === 'string' ? s.urlMode : 'public',
                 ...(typeof raw.removalSummary === 'string' && raw.removalSummary.length > 0
@@ -3579,6 +3584,86 @@ function applyBrowserTools(ctx, controller, getConfig) {
             return { ...(args.tabId === undefined ? {} : { tabId: args.tabId }), origin: reading.origin, text };
         },
     }));
+    // v0.12 L2：browser_sandbox 雏形（DESIGN §7）
+    const sandbox = new BrowserSandbox();
+    const resolveSandboxExtensionDir = () => {
+        const configured = String(getConfig().autoLaunchExtensionDir ?? '').trim();
+        if (configured.length > 0 && existsSync(configured))
+            return configured;
+        // 开发树：packages/browser-unified-plugin/src → ../../../extension
+        const here = path.dirname(fileURLToPath(import.meta.url));
+        const candidates = [
+            path.resolve(here, '..', '..', '..', 'extension'),
+            path.resolve(here, '..', 'extension'),
+            path.resolve(process.cwd(), 'extension'),
+        ];
+        for (const c of candidates) {
+            if (existsSync(path.join(c, 'manifest.json')))
+                return c;
+        }
+        // 装进 DSH 后 lib/ 旁边没有源码树：再看包内自带的 extension/，以及浏览器 profile 里记录的已加载扩展路径。
+        const fallback = findDefaultSandboxExtensionDir(here);
+        if (fallback !== undefined)
+            return fallback;
+        throw new Error('browser_sandbox：找不到扩展目录。请在设置里填 autoLaunchExtensionDir（未打包扩展路径）。');
+    };
+    // 2026-12-18 后端 seam：sandbox 注册成后端，browser_sandbox 的生命周期经它调用。
+    // 扩展目录 / 浏览器路径的解析仍在这里，报错文案不变。命令不经它（SandboxBackend.execute 不接工具面）。
+    const sandboxBackend = new SandboxBackend(sandbox, (mode) => {
+        const extensionDir = resolveSandboxExtensionDir();
+        const browserExe = String(getConfig().autoLaunchBrowserExe ?? '').trim();
+        return {
+            mode,
+            extensionDir,
+            ...(browserExe.length > 0 ? { browserExe } : {}),
+            log: (line) => { /* noop sink; status carries outcomes */ void line; },
+        };
+    });
+    backends?.setSandbox(sandboxBackend);
+    ctx.tools.register(defineTool({
+        name: 'browser_sandbox',
+        description: 'Manage a disposable sandbox browser (DESIGN §7): open | reset | close | status. Independent userDataDir/port/shotsDir; receipts carry env:sandbox. Default off — must open explicitly. Sandbox has no user logins.',
+        parameters: {
+            action: { type: 'string', required: true, description: 'open | reset | close | status' },
+            mode: { type: 'string', description: "'headful' | 'headless' (default headless)" },
+        },
+        output: {
+            schema: {
+                type: 'object',
+                additionalProperties: true,
+                properties: {
+                    env: { type: 'string', required: true },
+                    open: { type: 'boolean', required: true },
+                    instanceId: { type: 'string' },
+                    mode: { type: 'string' },
+                    port: { type: 'number' },
+                    userDataDir: { type: 'string' },
+                    shotsDir: { type: 'string' },
+                    extensionConnected: { type: 'boolean' },
+                    note: { type: 'string' },
+                },
+            },
+            render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
+        },
+        presentCall: () => ({ card: 'generic', title: 'Browser sandbox', kind: 'other' }),
+        async execute(args) {
+            const action = String(args.action ?? 'status');
+            const mode = args.mode === 'headful' ? 'headful' : 'headless';
+            const log = (line) => { try { /* best-effort */
+                void line;
+            }
+            catch { /* ignore */ } };
+            if (action === 'status')
+                return sandboxBackend.status();
+            if (action === 'close')
+                return await sandboxBackend.closeWithStatus();
+            if (action === 'open')
+                return await sandboxBackend.openWithStatus(mode);
+            if (action === 'reset')
+                return await sandboxBackend.resetWithStatus(mode);
+            return { env: 'sandbox', open: false, note: 'unknown action (use open|reset|close|status)' };
+        },
+    }));
 }
 /**
  * 0.2.0 的 `.volatile()` 字段在组合结果里不是普通值，而是惰性访问器对象
@@ -3637,6 +3722,9 @@ function unwrapVolatile(config) {
 }
 /** Cordis plugin entry: wire the settings-driven lifecycle plus the model-facing tools. */
 export function apply(ctx, config) {
+    // 2026-12-18 后端 seam：所有 browser_* 工具（含 unified-tools 与 buddy 注册的）都经 ctx.tools.register，
+    // 在这里统一给回执文本和失败 message 末尾加一行 backend=…。必须在任何工具注册之前装上。
+    installBackendReceiptTags(ctx);
     let resolved = unwrapVolatile(config);
     /**
      * 校验一份候选配置。抽出来是因为**运行中热更新走的是另一条入口**（见下面的
@@ -3664,6 +3752,17 @@ export function apply(ctx, config) {
     };
     validate(resolved);
     const controller = new BridgeController(line => ctx.logger.info(line));
+    // 后端注册点 browserBackend：extension + sandbox（sandbox 在 applyBrowserTools 里建好后补注册）。
+    // 工具面与 buddy 调的 controller.execute 改为经 resolve() 拿到的后端转发；默认永远是扩展后端，
+    // 扩展后端再调回原来的 BridgeController.execute，所以访问控制、离线重试、诊断都不变。
+    const extensionBackend = new ExtensionBackend(controller);
+    let registeredSandbox;
+    const backendRegistry = createBackendRegistry(extensionBackend, () => registeredSandbox);
+    controller.execute = async (command, params, signal, timeoutMs) => {
+        const backend = backendRegistry.resolve();
+        const options = timeoutMs === undefined ? { signal } : { signal, timeoutMs };
+        return await backend.execute(command, params, options);
+    };
     /** buddy 的运行态句柄：热更新时要让它按新配置重建旋钮（它自己的 apply 不会重跑）。 */
     let buddyHandle;
     const current = () => resolved;
@@ -3730,7 +3829,13 @@ export function apply(ctx, config) {
         version: () => currentPluginVersion(resolved.registryDir),
     };
     ctx.provide('browserBridge', bridgeService);
-    applyBrowserTools(ctx, controller, () => current());
+    // 后端注册点（与 browserBridge 并列，不替换它）：resolve / current / list。
+    ctx.provide('browserBackend', {
+        resolve: (prefer) => backendRegistry.resolve(prefer),
+        current: () => backendRegistry.current(),
+        list: () => backendRegistry.list(),
+    });
+    applyBrowserTools(ctx, controller, () => current(), { setSandbox: (b) => { registeredSandbox = b; } });
     // Unified self-update / design-registry tools (browser_check_update,
     // browser_design_show, browser_design_edit). Read-only pair plus an
     // approval-gated writer over the package registry copies.
